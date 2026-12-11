@@ -1,0 +1,30 @@
+# Environment secrets
+.env
+.env.local
+.env.*.local
+
+# Python
+__pycache__/
+*.pyc
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# Logs & runtime outputs
+*.log
+inbox/*.pdf
+outbox/
+
+# Sample PDFs in ./samples/ are intentionally included for portfolio preview
+# and can also be regenerated anytime via: python scripts/generate_sample_pdfs.py
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

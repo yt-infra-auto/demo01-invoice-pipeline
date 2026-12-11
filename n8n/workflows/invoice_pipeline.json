@@ -1,0 +1,296 @@
+{
+  "name": "Demo 01 - Invoice PDF Auto-Extraction & Validation Pipeline (v2 Idempotent)",
+  "nodes": [
+    {
+      "parameters": {
+        "triggerOn": "folder",
+        "path": "/data/inbox",
+        "events": [
+          "add"
+        ],
+        "options": {
+          "awaitWriteFinish": true
+        }
+      },
+      "id": "node-local-trigger",
+      "name": "Local Inbox Trigger",
+      "type": "n8n-nodes-base.localFileTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "triggerOn": "specificFolder",
+        "folderToWatch": {
+          "__rl": true,
+          "value": "REPLACE_WITH_GOOGLE_DRIVE_FOLDER_ID",
+          "mode": "id"
+        },
+        "event": "fileCreated"
+      },
+      "id": "node-gdrive-trigger",
+      "name": "Google Drive Trigger (環境別オプション実装)",
+      "type": "n8n-nodes-base.googleDriveTrigger",
+      "typeVersion": 1,
+      "position": [
+        180,
+        100
+      ],
+      "disabled": true,
+      "notes": "環境別オプション実装: 有効化時は Google Drive Download ノードでファイルIDからバイナリを取得し、Read PDF Binary の代わりに Call Extractor API へ接続してください。"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ ($json.path || $json.name || '').toLowerCase() }}",
+              "operation": "endsWith",
+              "value2": ".pdf"
+            }
+          ]
+        }
+      },
+      "id": "node-filter-pdf",
+      "name": "Filter PDF Only",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        400,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "fileSelector": "={{ $json.path }}",
+        "options": {}
+      },
+      "id": "node-read-pdf",
+      "name": "Read PDF Binary",
+      "type": "n8n-nodes-base.readWriteFile",
+      "typeVersion": 1,
+      "position": [
+        620,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.EXTRACTOR_API_URL || 'http://extractor-api:8000') + '/extract' }}",
+        "sendBody": true,
+        "contentType": "multipart-form-data",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "parameterType": "formBinaryData",
+              "name": "file",
+              "inputDataFieldName": "data"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "node-call-extractor",
+      "name": "Call Extractor API (Retry 3x)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        840,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput",
+      "notes": "5xx・タイムアウト時は最大3回リトライ（固定2秒待機。指数バックオフは scripts/run_local_pipeline.py 実装）。全失敗時はError出力からDead Letter Queueへ退避。"
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst path = require('path');\n\nconst outboxDir = '/data/outbox';\nconst dlqPath = path.join(outboxDir, 'dead_letter.jsonl');\nfs.mkdirSync(outboxDir, { recursive: true });\n\nconst results = [];\nfor (const item of $input.all()) {\n  const record = {\n    timestamp: new Date().toISOString(),\n    stage: 'extract',\n    filename: item.json.fileName || item.json.path || 'unknown.pdf',\n    error: item.json.error || item.json.message || 'Extractor API request failed'\n  };\n  fs.appendFileSync(dlqPath, JSON.stringify(record) + '\\n', 'utf8');\n  results.push({ json: { dlq_written: true, ...record } });\n}\nreturn results;"
+      },
+      "id": "node-dlq-writer",
+      "name": "Write Dead Letter Queue (DLQ)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1080,
+        540
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "string": [
+            {
+              "value1": "={{ $json.status }}",
+              "operation": "equals",
+              "value2": "OK"
+            }
+          ]
+        }
+      },
+      "id": "node-check-status",
+      "name": "IF Status == OK",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 1,
+      "position": [
+        1080,
+        240
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst path = require('path');\n\nconst outboxDir = '/data/outbox';\nconst csvPath = path.join(outboxDir, 'ledger.csv');\nconst statePath = path.join(outboxDir, 'processed_ledger.json');\nfs.mkdirSync(outboxDir, { recursive: true });\n\nlet state = { by_sha256: {}, by_doc_key: {} };\nif (fs.existsSync(statePath)) {\n  try {\n    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));\n    state = { by_sha256: parsed.by_sha256 || {}, by_doc_key: parsed.by_doc_key || {} };\n  } catch (_) {}\n}\n\nconst escapeCsv = (val) => {\n  const str = val === null || val === undefined ? '' : String(val);\n  if (/[\",\\r\\n]/.test(str)) {\n    return '\"' + str.replace(/\"/g, '\"\"') + '\"';\n  }\n  return str;\n};\n\nconst headers = [\n  'processed_at', 'filename', 'file_sha256', 'doc_key', 'status', 'vendor_name',\n  'invoice_number', 'invoice_date', 'due_date', 'invoice_reg_number',\n  'subtotal', 'tax', 'total', 'discrepancy', 'extraction_method', 'provider'\n];\n\nif (!fs.existsSync(csvPath) || fs.statSync(csvPath).size === 0) {\n  fs.writeFileSync(csvPath, '\\uFEFF' + headers.join(',') + '\\r\\n', 'utf8');\n}\n\nconst existingCsvText = fs.readFileSync(csvPath, 'utf8');\nconst results = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const d = j.data || {};\n  const sha = String(j.file_sha256 || '').trim();\n  const docKey = String(j.doc_key || '').trim();\n\n  const isDup =\n    (sha && (state.by_sha256[sha] || existingCsvText.includes(sha))) ||\n    (docKey && (state.by_doc_key[docKey] || existingCsvText.includes(docKey)));\n\n  if (isDup) {\n    results.push({ json: { ledger_path: csvPath, recorded: false, status: 'SKIPPED_DUPLICATE', ...j } });\n    continue;\n  }\n\n  const now = new Date().toISOString();\n  const row = [\n    now, j.filename || '', sha, docKey, j.status || '', d.vendor_name ?? '',\n    d.invoice_number ?? '', d.invoice_date ?? '', d.due_date ?? '',\n    d.invoice_reg_number ?? '', d.subtotal ?? '', d.tax ?? '', d.total ?? '',\n    j.discrepancy ?? '', j.extraction_method || 'text_layer', j.provider ?? ''\n  ].map(escapeCsv).join(',');\n  fs.appendFileSync(csvPath, row + '\\r\\n', 'utf8');\n\n  const entry = { recorded_at: now, filename: j.filename || '', file_sha256: sha, doc_key: docKey };\n  if (sha) state.by_sha256[sha] = entry;\n  if (docKey) state.by_doc_key[docKey] = entry;\n  fs.writeFileSync(statePath + '.tmp', JSON.stringify(state, null, 2) + '\\n', 'utf8');\n  fs.renameSync(statePath + '.tmp', statePath);\n\n  results.push({ json: { ledger_path: csvPath, recorded: true, ...j } });\n}\nreturn results;"
+      },
+      "id": "node-local-csv",
+      "name": "Idempotent Ledger CSV (UTF-8 BOM)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        160
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "const fs = require('fs');\nconst path = require('path');\n\nconst inboxDir = '/data/inbox';\nconst qDir = '/data/outbox/quarantine';\nconst manifestPath = path.join(qDir, 'quarantine_manifest.json');\nfs.mkdirSync(qDir, { recursive: true });\n\nlet entries = [];\nif (fs.existsSync(manifestPath)) {\n  try { entries = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) || []; } catch (_) { entries = []; }\n}\n\nconst results = [];\nfor (const item of $input.all()) {\n  const j = item.json;\n  const d = j.data || {};\n  const filename = path.basename(j.filename || 'unknown.pdf');\n  const src = path.join(inboxDir, filename);\n  const dst = path.join(qDir, filename);\n  if (fs.existsSync(src)) {\n    fs.copyFileSync(src, dst);\n  }\n  const entry = {\n    quarantined_at: new Date().toISOString(),\n    filename,\n    quarantined_path: dst,\n    file_sha256: j.file_sha256 || '',\n    status: j.status || 'NEEDS_REVIEW',\n    reasons: j.reasons || [],\n    discrepancy: j.discrepancy ?? null,\n    vendor_name: d.vendor_name ?? null,\n    invoice_date: d.invoice_date ?? null,\n    due_date: d.due_date ?? null,\n    invoice_reg_number: d.invoice_reg_number ?? null,\n    subtotal: d.subtotal ?? null,\n    tax: d.tax ?? null,\n    total: d.total ?? null\n  };\n  entries = entries.filter((e) => (entry.file_sha256 ? e.file_sha256 !== entry.file_sha256 : e.filename !== filename));\n  entries.push(entry);\n  fs.writeFileSync(manifestPath + '.tmp', JSON.stringify(entries, null, 2) + '\\n', 'utf8');\n  fs.renameSync(manifestPath + '.tmp', manifestPath);\n\n  const reasons = Array.isArray(j.reasons) ? j.reasons.join(', ') : String(j.reasons || 'UNKNOWN');\n  const disc = typeof j.discrepancy === 'number' && j.discrepancy !== 0\n    ? `${j.discrepancy > 0 ? '+' : ''}${j.discrepancy.toLocaleString('ja-JP')} 円`\n    : '該当なし / 0 円';\n  const payload = {\n    text: `🚨 請求書異常検知 (NEEDS_REVIEW): ${filename}`,\n    attachments: [\n      {\n        color: '#D93025',\n        title: `要確認ファイル: ${filename}`,\n        fields: [\n          { title: '異常理由コード', value: reasons, short: false },\n          { title: '取引先名', value: d.vendor_name || '未取得', short: true },\n          { title: '差異金額', value: disc, short: true },\n          { title: 'インボイス番号', value: d.invoice_reg_number || '未取得', short: true },\n          { title: '抽出金額', value: `税抜: ${d.subtotal} / 税: ${d.tax} / 税込合計: ${d.total}`, short: false },\n          { title: '隔離先ファイル', value: dst, short: false }\n        ],\n        footer: 'demo01_invoice_pipeline | Deterministic Validator'\n      }\n    ]\n  };\n  results.push({ json: payload });\n}\nreturn results;"
+      },
+      "id": "node-quarantine-and-alert",
+      "name": "Quarantine PDF & Build Alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        360
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.SLACK_WEBHOOK_URL || 'http://extractor-api:8000/mock-slack' }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "id": "node-send-slack",
+      "name": "Send Slack / Mock-Slack Alert",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1600,
+        360
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1500
+    }
+  ],
+  "connections": {
+    "Local Inbox Trigger": {
+      "main": [
+        [
+          {
+            "node": "Filter PDF Only",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter PDF Only": {
+      "main": [
+        [
+          {
+            "node": "Read PDF Binary",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read PDF Binary": {
+      "main": [
+        [
+          {
+            "node": "Call Extractor API (Retry 3x)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Call Extractor API (Retry 3x)": {
+      "main": [
+        [
+          {
+            "node": "IF Status == OK",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Write Dead Letter Queue (DLQ)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "IF Status == OK": {
+      "main": [
+        [
+          {
+            "node": "Idempotent Ledger CSV (UTF-8 BOM)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Quarantine PDF & Build Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Quarantine PDF & Build Alert": {
+      "main": [
+        [
+          {
+            "node": "Send Slack / Mock-Slack Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Asia/Tokyo"
+  },
+  "versionId": "2.0.0",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": [
+    {
+      "name": "invoice"
+    },
+    {
+      "name": "b2b-automation"
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+services:
+  extractor-api:
+    build:
+      context: ./extractor
+      dockerfile: Dockerfile
+    container_name: invoice-extractor-api
+    restart: unless-stopped
+    ports:
+      # Loopback-only binding (127.0.0.1); avoids 0.0.0.0 exposure and host port 8000 conflicts
+      - "127.0.0.1:18080:8000"
+    env_file:
+      - .env
+    environment:
+      - LLM_PROVIDER=${LLM_PROVIDER:-mock}
+      - DEMO_MODE=${DEMO_MODE:-false}
+      - SCAN_TEXT_MIN_CHARS=${SCAN_TEXT_MIN_CHARS:-40}
+      - MAX_PDF_BYTES=${MAX_PDF_BYTES:-10485760}
+      - MAX_PDF_PAGES=${MAX_PDF_PAGES:-20}
+      - MAX_OCR_PAGES=${MAX_OCR_PAGES:-5}
+      - OUTBOX_DIR=/data/outbox
+      - TZ=${TZ:-Asia/Tokyo}
+    volumes:
+      - ./inbox:/data/inbox:ro
+      - ./outbox:/data/outbox
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - invoice-net
+
+  n8n:
+    # Pinned n8n release tag (no :latest drift)
+    image: docker.n8n.io/n8nio/n8n:1.88.0
+    container_name: invoice-n8n
+    restart: unless-stopped
+    depends_on:
+      extractor-api:
+        condition: service_healthy
+    ports:
+      # Loopback-only binding (127.0.0.1)
+      - "127.0.0.1:15678:5678"
+    environment:
+      - TZ=${TZ:-Asia/Tokyo}
+      - GENERIC_TIMEZONE=${TZ:-Asia/Tokyo}
+      - N8N_HOST=127.0.0.1
+      - N8N_PORT=5678
+      - N8N_PROTOCOL=http
+      - WEBHOOK_URL=http://127.0.0.1:15678/
+      - N8N_DIAGNOSTICS_ENABLED=false
+      - N8N_PERSONALIZATION_ENABLED=false
+      - NODE_FUNCTION_ALLOW_BUILTIN=fs,path,crypto
+      - N8N_BLOCK_ENV_ACCESS_IN_NODE=false
+      - DEMO_MODE=${DEMO_MODE:-false}
+      - EXTRACTOR_API_URL=http://extractor-api:8000
+      - SLACK_WEBHOOK_URL=${SLACK_WEBHOOK_URL:-}
+      - GOOGLE_SHEETS_SPREADSHEET_ID=${GOOGLE_SHEETS_SPREADSHEET_ID:-}
+    volumes:
+      - ./inbox:/data/inbox:ro
+      - ./outbox:/data/outbox
+      - ./n8n/workflows:/home/node/workflows:ro
+      - n8n_data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - invoice-net
+
+volumes:
+  n8n_data:
+
+networks:
+  invoice-net:
+    driver: bridge
